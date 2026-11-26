@@ -51,3 +51,6 @@ venv/
 dist/
 .eggs/
 *.so
+
+# Custom
+docs/superpowers/*

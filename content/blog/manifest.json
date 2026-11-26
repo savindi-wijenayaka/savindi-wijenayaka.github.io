@@ -1,5 +1,22 @@
 [
   {
+    "title": "Cross-cloud authentication: how an Azure job calls a Google Cloud service with no keys",
+    "slug": "cross-cloud-authentication-azure-to-gcp",
+    "date": "2026-11-26",
+    "excerpt": "How a job on Azure calls a private service on Google Cloud with no stored keys, and the token exchanges that make it work.",
+    "tags": [
+      "Authentication",
+      "Google Cloud",
+      "Azure",
+      "Workload Identity Federation"
+    ],
+    "source": "native",
+    "mediumUrl": "",
+    "featured": false,
+    "readingTime": 13,
+    "convertedAt": "2026-11-27T02:14:54Z"
+  },
+  {
     "title": "GitHub Actions: Pushing Artifacts to any Repository",
     "slug": "github-actions-pushing-artifacts-to-any-repository",
     "date": "2024-08-15",
