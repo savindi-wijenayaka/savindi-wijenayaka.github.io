@@ -72,9 +72,11 @@ function PostHero({ meta }: { meta: PostMeta }) {
       <div className="bl-meta" style={{ marginBottom: "1.5rem" }}>
         <span>{formatDate(meta.date)}</span>
         {meta.readingTime && <span>{meta.readingTime} min read</span>}
-        <a href={meta.mediumUrl} target="_blank" rel="noopener noreferrer">
-          Read on Medium ↗
-        </a>
+        {meta.mediumUrl && (
+          <a href={meta.mediumUrl} target="_blank" rel="noopener noreferrer">
+            Read on Medium ↗
+          </a>
+        )}
       </div>
 
       {meta.coverImage && (

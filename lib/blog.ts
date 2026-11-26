@@ -9,8 +9,8 @@ export interface PostMeta {
   date: string;
   excerpt: string;
   tags: string[];
-  source: "medium";
-  mediumUrl: string;
+  source: "medium" | "native";
+  mediumUrl: string; // empty for native posts
   coverImage?: string;
   featured: boolean;
   readingTime?: number;
