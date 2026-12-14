@@ -9,147 +9,177 @@ mediumUrl: ""
 featured: false
 ---
 
-Hola readers! Today we are going to talk about something that gave me quite a headache: how a service in one cloud proves who it is to a service in another cloud.
+Hola readers! Today we are going to talk about something that gave me quite a headache: how a service in one cloud proves its identity to a service in another cloud.
 
-Recently I was responsible for designing an ML service on Google Cloud, which is called by a job running on Azure. There were no stored keys, and both services were inside private networks. Inside a single cloud, authentication is simple and straightforward, because one authority handles everything. Here, there is no such central authority. Do we trust Azure or do we trust GCP to manage everything? Sounds a bit biased, yeah? Us MLEs hate bias, apparently so do SREs 🤭. So cross-cloud authentication is a bit of a couple dance: there are several token exchanges in a row, and the docs explain each piece on its own, but sadly not the whole picture. Grasping the overall concept was the hardest part for me, much harder than the code. In this day and age, I refuse to let my brain rot, so I went down a rabbit hole to find out how things work, and the why behind the how. So this is a little write-up giving you the full picture, so you do not have to go down that same rabbit hole.
+Recently, I was responsible for designing an ML service on Google Cloud, which is called by a job running on Azure. There were no stored keys, and both services were inside private networks.
+
+Inside a single cloud, one authority handles everything, so authentication is easy. Across two clouds, nobody holds that role. Do we trust Azure, or do we trust GCP? Neither can vouch for the other alone, so they trade tokens, several in a row, like a couple dance.
+
+Although the docs explain each piece on its own, they sadly don't give the whole picture. Grasping the overall concept was the hardest part for me, much harder than the code. So I went down a rabbit hole to find out how things work, and the why behind the how. This is a little write-up that gives you the full picture, so you do not have to go down that same rabbit hole.
 
 One note before we start: I will assume Service A (the Azure job) can already reach Google's endpoints. Networking is a separate topic, and today is all about cross-cloud trust. Let me tell you today's outline first:
 
-1. Why single-cloud auth feels easy
-2. Why cross-cloud is different
+1. Why does single-cloud auth feel easy?
+2. Why is cross-cloud different?
 3. The visitor badge
-4. The setup, in plain words
-5. The full chain, step by step
-6. What has to match
-7. What breaks?
+4. The setup
+5. The full chain
+6. Fantastic bugs and where to find them
 
-### Why single-cloud auth feels easy
+Let's dive into it.
+
+### Why does single-cloud auth feel easy?
 
 Inside one cloud, one authority knows everyone. Start with a person. When you log in to a cloud console, the cloud knows who you are and decides what you are allowed to touch. That is your ***user identity***.
 
-Programs need the same thing. A ***workload*** is a program running in the cloud, like a job or an ML service, and nobody is sitting there to type a password for it. So it gets an identity of its own, a bit like an employee ID card: your company prints the card, and your company's own doors check it. Google Cloud calls this identity a ***service account*** (SA). Azure calls it a ***service principal*** (SP). Either way, the workload asks its platform "who am I?", gets a token, and the receiving service trusts that token because the same platform issued it. You give the account permission to do things, attach it to the workload, and it works. For example, say a nightly job needs to read files from a storage bucket. You give the job's account permission to read that one bucket and nothing else. When the job runs, it shows its token. The storage service confirms the token was issued by the cloud's own identity service, the ***identity provider*** (IdP), then checks that this account is allowed to read that bucket. One authority, one token: easy!
+Programs need the same thing. A ***workload*** is a program running in the cloud, like a job or an ML service, and nobody is sitting there to type a password for it. So it gets an identity of its own, a bit like an employee ID card: your company prints the card, and your company's own doors check it. Google Cloud calls this identity a ***service account*** (SA). Azure calls it a ***service principal*** (SP). Either way, the platform already knows which identity is attached to the workload, so the workload just asks it for a token, and the receiving service trusts that token because the same platform issued it. You give the account permission to do things, attach it to the workload, and it works.
 
-### Why cross-cloud is different
+For example, say a nightly job needs to read files from a storage bucket. You give the job's account permission to read that one bucket and nothing else. When the job runs, it shows its token. The storage service confirms the token was issued by the cloud's own ***identity provider*** (IdP), then checks that this account is allowed to read that bucket. One authority, one token: easy!
 
-Service B lives on Google Cloud. Service A lives on Azure. Service A has an Azure identity (an SP), while Service B only recognises Google identities (SAs). So for Google, an Azure workload is a mere outsider. I also did not want a long-lived Google key sitting inside Service A, which is a vulnerability and a bad idea. A key is just a file: whoever holds a copy can act as that service account, from anywhere, until someone notices and revokes it. It also has to be stored and rotated on Service A's side, and a leak is easy to miss. Google's own docs caution against service account keys. A short-lived token avoids all of this, because it expires on its own. So Google has to agree to trust Azure's identity service, and in return it hands out its own short-lived token.
+### Why is cross-cloud different?
 
-The answer is *federation* (If your mind slipped to federated learning, and that is a good thing: loosely, both let independent parties cooperate without handing over their private thing, data there, credentials here). In simple terms, Google agrees to believe tokens issued by Azure's identity service (***Entra***, formerly Azure AD), and swaps a short-lived Entra token for a short-lived Google one. An Entra token is just a signed, short-lived proof of who the caller is. Google calls this ***Workload Identity Federation***. Nothing permanent is stored; every token expires quickly. The price is that you now deal with several tokens in a row, each one proving something slightly different. That chain is what confused me when I started this architecture design.
+Let's set the scene. Service B lives on Google Cloud, and Service A lives on Azure. Service A has an Azure identity, a service principal (SP). Service B only recognises Google identities, which are service accounts (SAs). So as far as Google is concerned, an Azure workload is a complete outsider. It does not matter who Service A is in Azure; Google has never heard of it.
+
+#### The easy way
+
+The simple option is to create a long-lived key for a Google service account and place it inside Service A. Service A sends a token made from that key with every call, and Service B validates it to establish authentication and authorisation. It works.
+
+#### Why I did not do it
+
+I did not want a long-lived Google key sitting inside Service A. It is a vulnerability, and a bad idea. Here is why:
+
+- A key is just a file. Whoever holds a copy can act as that service account, from anywhere, until someone notices and revokes it.
+- It has to be stored and rotated on Service A's side.
+- A leak is easy to miss.
+- Google's own docs caution against service account keys.
+
+Think of it like handing out a spare key to your house. You can never be sure how many copies exist or who is holding them. A visitor pass that stops working by evening feels like a much safer deal.
+
+![One cloud vs cross-cloud](/assets/blog/cross-cloud-authentication-azure-to-gcp-fig1-one-cloud-vs-two.png)
+
+*Figure 1: One cloud vs cross-cloud*
+
+#### What I did instead
+
+The fix is a short-lived token. It expires on its own, so every problem above goes away. There is nothing to rotate, and a stolen token is useless after a short while.
+
+But for this to work, Google has to agree to trust Azure's identity service, and in return it hands out its own short-lived token. The answer is ***federation***. If your mind slipped to federated learning, that is a good thing. Loosely, both let independent parties cooperate without handing over their private thing: data there, credentials here.
+
+In simple terms, Google agrees to trust tokens issued by Azure's identity service (***Entra***, formerly Azure AD). Then it swaps a short-lived Entra token for a short-lived Google one. An Entra token is just a signed, short-lived proof of who the caller is. Google calls this ***Workload Identity Federation***.
+
+Nothing permanent is stored, and every token expires quickly. Yes! It is as simple as that.
+
+But hey, there is a price. You now deal with several tokens in a row, and each one proves something slightly different. That chain is what confused me when I started this architecture design, so let's walk through it step by step.
 
 ### The visitor badge
 
-Think of Service A as a visitor who works for one company (Azure), trying to enter a building owned by another (Google, where Service B lives). The building only accepts badges that Google printed, and its doors only know staff members, never visitors.
+Think of Service A as a visitor who works for one company (Azure), trying to enter a building B owned by another (Google). The building only accepts badges printed by Google, and its doors recognise only staff members, never visitors.
 
-So the visitor does three things. First, ask the Azure ID office for a short-lived card. Second, show that card at Google's front desk, which has a standing agreement with Azure, set up in advance, to trust visitors carrying Azure-issued short-lived ID cards. So it believes the card. The desk hands over a visitor pass: the visitor is still an outsider, but now a known one. Third, the visitor takes the pass to Google's badge printer. Google keeps a rule on file, written in advance by whoever set this up, saying this visitor is allowed to act as one particular staff member. That is ***impersonation***. In simple terms, the visitor does not become that staff member, but borrows their access for a short time. So the printer prints a badge carrying the staff member's number, addressed to this one building, and it expires soon. Now the visitor goes to the door.
+So the visitor does three things.
 
-At the door there are two guards. Guard 1 is building security, and checks three things: is the badge really from Google, is it addressed to this building, and is this staff member allowed in at all? Guard 2 sits at the reception desk inside. They check the badge again, then look up the staff member's number on the list of staff members allowed into that building. They use the number, not the name, because a new employee can share a name with someone who left, but never the same number. We will see why that matters later. With two guards, a mistake at one door does not let the wrong person in.
+1. **Ask the Azure ID office for a temporary card.**
+2. **Show that card at Google's front desk.** The desk has a standing agreement with Azure, set up in advance, to trust visitors carrying Azure-issued short-lived ID cards. So it believes the temporary card presented to it and hands over a visitor pass. The visitor is still an outsider, but now a known one.
+3. **Take the pass to Google's badge printer.** Google keeps a rule on file, written in advance by whoever set this up, stating that this visitor is allowed to act as a particular staff member. That is ***impersonation***. In simple terms, the visitor does not become that staff member, but borrows their access for a short time. So the printer prints a badge carrying the staff member's number, addressed to this one building, and it expires soon.
 
-### The setup, in plain words
+Now the visitor goes to the door. There are two guards:
 
-Before anything runs, six things have to exist. We will focus on the concepts in here, not the commands.
+- **Guard 1** is building security, and checks three things: is the badge really from Google, is it addressed to this building, and is this staff member allowed in at all?
+- **Guard 2** sits at the reception desk inside. They check the badge again, then look up the staff member's number on the list of staff members allowed into that building. They use the number, not the name, because a new employee can share a name with someone who left, but never the same number. We will see why that matters later.
 
-- On Azure, a ***managed identity*** attached to Service A's job. This is the "I am this Azure workload" starting point. Managed identity is a special kind of service principal that Azure creates for you, and Azure handles its credentials, so there is no secret for you to store.
-- On Google Cloud, a federation pool and a provider. The pool is the place where Google manages identities that come from outside. The provider is the standing agreement with Azure: it says which outside identity service to believe (here, Entra), so Google can validate Azure tokens. This is the front desk from the badge story.
-- A Google service account that Service A's identity is allowed to act as. This is the staff member the visitor is allowed to broww the access from.
-- Permission for that service account to call Service B.
-- The platform's list of accepted ***audiences***. An audience is who a token is addressed to, like the building named on the badge. Here it is Service B, so you set the list to the one audience you chose for it.
-- Config inside Google's Service B: the audience it expects, and a list of allowed callers identified by the Google service account's numeric unique ID.
+With two guards, a mistake at one door prevents the wrong person from getting in.
 
-Service A itself only needs five settings, and none of them is a secret. They are names and addresses:
+![The visitor badge analogy and how it relates to the real scenario](/assets/blog/cross-cloud-authentication-azure-to-gcp-fig2-visitor-badge.png)
 
-- Service B's base URL: where to call. The token is only ever sent to this host.
-- Service B's audience: the building named on the badge.
-- The service account email: which staff member Service A acts as.
-- The federation provider's resource name: the full name of the standing agreement with Azure, so Google knows which one to use.
-- The Entra token scope: what Service A asks Azure for. It names the Azure application the Entra token is for, and becomes that token's audience, so it has to match what the provider allows.
+*Figure 2: The visitor badge analogy and how it relates to the real scenario*
 
-### The full chain, step by step
+### The setup
 
-When the job starts, it reads those settings and builds an HTTP client around a token provider. Nothing is fetched yet. Everything below happens on the first request: three calls to get a badge, then the real one.
+Before anything runs, a few things have to exist. We will focus on the concepts here, not the commands. I put them in a fancy illustration so they don't read like boring text. Check out Figure 3.
 
-```
- +------------------------------+                            +----------------------------------+
- | AZURE                        |                            | GOOGLE CLOUD                     |
- | +--------------------------+ |                            | +------------------------------+ |
- | |                          |-- 2. [ Entra token ] --------->| Security Token Service       | |
- | |                          |<-- [ federated token ] --------| (Google Cloud)               | |
- | |                          | |                            | +------------------------------+ |
- | |                          | |                            | +------------------------------+ |
- | |                          |-- 3. [ federated token ] ----->| IAM Service Account          | |
- | |                          |<-- [ Google ID token ] --------| Credentials API              | |
- | |                          | |                            | | (Google Cloud)               | |
- | |        Service A         | |                            | +------------------------------+ |
- | |                          | |                            | +------------------------------+ |
- | |                          |-- 4. [ Google ID token ] ----->| Service B: Gate 1            | |
- | |                          | |                            | | platform (Google Cloud)      | |
- | |                          | |                            | | checks signature, audience   | |
- | |                          | |                            | | and invoke permission        | |
- | |                          | |                            | | fail: rejected               | |
- | +--------------------------+ |                            | +------------------------------+ |
- |      v 1. ask for a token    |                            |       |                          |
- |      ^ [ Entra token ]       |                            |       | the request passes       |
- | +--------------------------+ |                            |       v                          |
- | | Microsoft Entra ID       | |                            | +------------------------------+ |
- | | (Azure)                  | |                            | | Service B: Gate 2            | |
- | +--------------------------+ |                            | | your app (Google Cloud)      | |
- |                              |                            | | verifies signature, issuer   | |
- |                              |                            | | audience and expiry          | |
- |                              |                            | | subject must be on the       | |
- |                              |                            | | allowed list                 | |
- |                              |                            | | fail: unauthenticated        | |
- |                              |                            | | or forbidden                 | |
- |                              |                            | +------------------------------+ |
- |                              |                            |       |                          |
- |                              |                            |       | 5. get public keys       |
- |                              |                            |       |    (cached)              |
- |                              |                            |       v                          |
- |                              |                            | +------------------------------+ |
- |                              |                            | | Google OAuth2 certs          | |
- |                              |                            | | endpoint                     | |
- |                              |                            | | (Google)                     | |
- |                              |                            | +------------------------------+ |
- +------------------------------+                            +----------------------------------+
+![Setup and configs](/assets/blog/cross-cloud-authentication-azure-to-gcp-fig3-setup.png)
 
- Entra token         "I am this managed identity"
- federated token     "Google trusts that identity"
- Google ID token     "this service account may enter Service B"
-```
+*Figure 3: Setup and configs*
 
-[TODO: replace with Excalidraw image]
+One thing to clarify is that a ***managed identity*** is a special kind of service principal that Azure creates for you and whose credentials Azure manages, so there is no secret for you to store.
 
-Call 1 gets the Entra token. In my case the Azure platform serves the managed identity token through its own local identity endpoint, so I needed a small custom token supplier to hand the Google auth library a fresh Entra token when it asks.
+### The full chain
 
-Call 2 is the exchange at `sts.googleapis.com`. Google checks the token against the provider you configured and returns a federated access token. The caller is now a recognised Google principal, but it is still just "that managed identity".
+When the client job (Service A) starts, it reads those settings and builds an HTTP client around a token provider. Nothing is authenticated at this point; that happens on the first request.
 
-Call 3 is the one the docs never showed me in context. The federated principal calls `iamcredentials.googleapis.com` and asks for an ID token for the target service account. This is the impersonation step from the badge story: Service A borrows the service account's access, it does not turn into it. The request carries the audience (Service B's) and asks to include the service account's email. What comes back is a Google-signed JWT with the issuer `accounts.google.com`, your audience, the service account's numeric unique ID as the subject, and its own expiry time. The Google docs I checked describe this call and its permission (`iam.serviceAccounts.getOpenIdToken` on the service account), but none I found describes a federated principal making it. It worked in my setup, and I am telling you that as my experience, not as a documented guarantee.
+Let's say the client now wants to call Service B. First, it has to sort out authentication. It makes three calls to get a short-lived token, one that Google Cloud's Service B will accept. Then, with that token in hand, the actual API request goes out to Service B. Service B checks the token for both authentication and authorisation, and only if both pass does the response come back. Here is the flow:
 
-Call 4 is the real request. The token provider attaches `Authorization: Bearer` only when the request host is Service B's host. For any other host it returns an empty token and no header is sent, so the token does not leak to other services.
+![The token dance, step by step full flow](/assets/blog/cross-cloud-authentication-azure-to-gcp-fig4-full-chain.png)
 
-At Service B, the two guards from the badge story are the two gates in the diagram. Gate 1 belongs to the platform. If it refuses, nothing shows up in your app's logs, so the failure is easy to miss. Gate 2 is your own code, and it is where step 5 happens: it fetches Google's public keys from `www.googleapis.com/oauth2/v3/certs`, caches them with a limited refetch rate and a short timeout, and answers "unavailable" if it cannot reach them. The email claim in the token is recorded but never used to let anyone in.
+*Figure 4: The token dance, step by step full flow*
 
-So the two decisions stay separate. Google decides whether Service A may become the service account. The platform and Service B decide whether that service account may call Service B.
+Follow the arrow colours in the figure, because each colour is one token. Let's walk through it step by step.
 
-### What has to match
+#### Step 0: Set up in advance
 
-Several strings have to agree across the boundary, and a mismatch in any one of them breaks the chain. Here is the list in one place.
+Everything from the previous section is already in place before the first request. The key point is that Google trusts Entra, with no secret shared, only a rule. That is why no secret is stored anywhere in the chain.
 
-| Service A side | Service B / Google side | Must match |
-|---|---|---|
-| Entra token scope | What the federation provider trusts | The Entra token's audience |
-| Federation provider resource name | The provider that trusts the Entra issuer | Same provider |
-| Service account email | The impersonation and invoke permissions | Same service account |
-| Service B's audience | The platform allow-list and Service B's expected audience | Exactly the same string |
-| (the service account's identity) | Service B's allowed-caller list | The numeric unique ID, not the email |
+#### Step 1: Service A asks Azure for a token
 
-### What breaks?
+Say Service A serves the managed identity token through its own identity endpoint, not IMDS (Instance Metadata Service). Google's ready-made credential config reads IMDS, so it does not work here. In my case, I wrote a small token supplier that hands the Google auth library a fresh Entra token whenever it asks for one.
+
+#### Step 2: Swap the Entra token for a federated token at STS
+
+The Entra token goes to `sts.googleapis.com`. Google checks it against the provider I configured and returns a federated access token. With the federated token in hand, Service A is now a federated principal as far as Google Cloud IAM is concerned.
+
+> A federated principal is an external user, workload, or set of identities managed by a third-party identity provider (IdP), which is granted access to Google Cloud resources through identity federation rather than a native Google-managed account.
+
+In simple terms, Google does not know Service A as one of its own accounts. However, it knows it as an Azure identity it was told to trust in Step 0.
+
+But Service A has no access yet. It is still just that managed identity, and it can't call Service B yet.
+
+#### Step 3: Impersonation of the service account
+
+Now comes the impersonation step. Service A calls `iamcredentials.googleapis.com` and asks for an ID token for the service account that has access to Service B. Service A borrows that service account's access; it does not become it. The request carries Service B's audience and asks for the service account's email to be included.
+
+What comes back is a Google-signed JWT with these claims:
+
+- **Issuer:** `accounts.google.com`
+- **Audience:** Service B's
+- **Subject:** the service account's numeric unique ID
+- **Expiry:** the token's own `exp`
+
+One important note: only the first request pays for steps 1 to 3. After that, the token is cached and renewed 5 minutes before it expires. Without this, the client would spend more time resolving tokens than doing the work it was meant to do.
+
+Voila! Three calls done, and Service A holds a Google ID token that is capable of invoking Service B.
+
+#### Step 4: The classic API call
+
+The token provider attaches `Authorization: Bearer <token>`, but only when the request host is Service B's host. For any other host it returns an empty token, so no header is sent and the token cannot reach other services.
+
+The request now meets the two gates from the badge story:
+
+- **Gate 1** belongs to the platform. A request it refuses never reaches Service B (or in simpler terms, your app), so nothing appears in your logs and the failure is easy to miss.
+- **Gate 2** is your own code, and this is where the next few steps happen.
+
+#### Step 5: Fetch Google's public keys
+
+Gate 2 fetches Google's public keys from `www.googleapis.com/oauth2/v3/certs`. It caches them, limits how often it refetches and uses a short timeout. Then it verifies the signature, issuer, audience and expiry, and checks the caller against the allow list. The response codes returned to the client may look like this:
+
+- `401`: the token is missing or invalid
+- `403`: the token is valid but the caller is not on the allow list
+- `503`: Gate 2 could not fetch Google's keys
+
+#### Step 6: Service B answers Service A
+
+If both gates pass, the response comes back to Service A. 💪
+
+The two decisions stay separate. Google decides whether Service A may impersonate the service account. The platform and Service B decide whether that service account may call Service B.
+
+### Fantastic bugs and where to find them
 
 I find it easiest to read a failure by where it shows up.
 
-- An authentication error in Service A's logs: one of the three calls failed. Check the Entra scope, the federation provider, the permission to act as the service account, and that Service A can reach the two Google token endpoints.
-- Rejected, with nothing in Service B's logs: Gate 1. The audience is wrong or the invoke permission is missing.
-- Unauthenticated, with a warning in Service B's logs: Gate 2. The logged reason names the claim that failed.
-- Forbidden: the token is valid, but the subject is not on the allow-list. Here is the trap behind the badge story. The allow-list holds the service account's unique ID. If a service account is deleted and recreated, it keeps its email but gets a new ID, and the old entry no longer matches. A new employee with the same name gets nothing.
-- Unavailable: Service B could not fetch Google's public keys.
+- **An authentication error in Service A's logs:** one of the three calls failed. Check the Entra scope, the federation provider, the permission to act as the service account, and that Service A can reach the two Google token endpoints.
+- **Rejected, with nothing in Service B's logs:** Gate 1. The audience is wrong, or the invoke permission is missing.
+- **Unauthenticated, with a warning in Service B's logs:** Gate 2. The logged reason names the failed claim.
+- **Forbidden:** the token is valid, but the subject is not on the allow list. Here is the trap behind the badge story. The allow list holds the service account's numeric unique ID, taken from the `sub` claim. The `email` claim is recorded but never grants access. Why does this matter? If the service account is deleted and recreated, it keeps its email but gets a new ID. Gate 2 then returns `403` until you update the allow list.
+- **Unavailable:** Service B could not fetch Google's public keys.
 
-If anything is unclear, or if you spot a mistake, tell me in the comments and I will help. 🤗
+If anything is unclear or you spot a mistake, tell me in the comments and I will help. 🤗
 
 See you soon with another post! Happy Coding!
