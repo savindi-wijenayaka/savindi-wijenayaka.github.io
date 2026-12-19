@@ -7,6 +7,7 @@ tags: ["Authentication", "Google Cloud", "Azure", "Workload Identity Federation"
 source: "native"
 mediumUrl: ""
 featured: false
+coverImage: "/assets/blog/cross-cloud.webp"
 ---
 
 Hola readers! Today we are going to talk about something that gave me quite a headache: how a service in one cloud proves its identity to a service in another cloud.
