@@ -14,7 +14,8 @@
     "mediumUrl": "",
     "featured": false,
     "readingTime": 12,
-    "convertedAt": "2026-12-14T09:21:49Z"
+    "convertedAt": "2026-12-19T19:18:03Z",
+    "coverImage": "/assets/blog/cross-cloud.webp"
   },
   {
     "title": "GitHub Actions: Pushing Artifacts to any Repository",
