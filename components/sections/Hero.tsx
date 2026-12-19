@@ -24,7 +24,7 @@ export default function Hero() {
               </h1>
             </div>
             <div className="enter" style={{ animationDelay: "60ms" }}>
-              <p className="hero-title">Senior Machine Learning Engineer</p>
+              <p className="hero-title">Machine Learning Engineer</p>
               <p className="hero-intro">
                 Great AI models need great systems. I build both.
               </p>
